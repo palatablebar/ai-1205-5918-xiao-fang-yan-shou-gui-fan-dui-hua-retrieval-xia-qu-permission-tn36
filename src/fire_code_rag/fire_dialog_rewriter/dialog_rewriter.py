@@ -2,64 +2,47 @@
 
 from __future__ import annotations
 
-import re
 import unicodedata
+from dataclasses import dataclass
 
-from .contracts import DialogTurnContext, EntitySpan, NormalizedOffsetMap
-
-BUILDING_CATEGORIES = (
-    "一类高层公共建筑",
-    "二类高层公共建筑",
-    "涉密战备地下指挥所", "涉密地下指挥所",
-    "地下轨道枢纽",
-    "高层住宅",
-    "丙类多层厂房",
-    "丙类厂房",
-    "地下汽车库",
-    "地下车库",
-    "养老设施",
-    "老年人照料设施",
-    "临港仓储",
-    "民用建筑",
-    "战备工程",
+from .contracts import (
+    ContextBoundary,
+    DialogTurnContext,
+    EntitySpan,
+    NormalizedOffsetMap,
+    QuestionPoint,
+)
+from .lexicon import (
+    ANAPHORA_MARKERS,
+    BUILDING_CATEGORIES,
+    CLAUSE_CODE_RE,
+    FACILITY_TERMS,
+    FIRE_RESISTANCE_PATTERNS,
+    HEIGHT_RE,
+)
+from .query_decomposer import (
+    build_standalone_point_query,
+    context_prefix_parts,
+    decompose_question_points,
+    extract_part_location,
+    resolve_context_boundary,
 )
 
-FIRE_RESISTANCE_PATTERNS = (
-    (re.compile(r"一、二级耐火等级|一二级耐火等级"), "一、二级"),
-    (re.compile(r"一级耐火等级|耐火等级一级|一级"), "一级"),
-    (re.compile(r"二级耐火等级|耐火等级二级|二级"), "二级"),
-    (re.compile(r"三级耐火等级|耐火等级三级|三级"), "三级"),
-)
-
-FACILITY_TERMS = (
-    "自动喷水灭火系统",
-    "自动灭火系统",
-    "七氟丙烷气体灭火系统",
-    "消防电梯",
-    "防烟楼梯间",
-    "火灾自动报警系统",
-    "机械排烟",
-    "防火分区",
-    "安全出口",
-    "泄压口",
-    "事故废水导流收集池",
-    "事故收集池",
-)
-
-ANAPHORA_MARKERS = (
-    "该建筑",
-    "这类厂房",
-    "上述场所",
-    "上述耐火等级",
-    "该场所",
-    "该车库",
-    "同前",
-    "前述建筑",
-    "前述地下室",
-)
-
-CLAUSE_CODE_RE = re.compile(r"(?:GB\s*\d{5}(?:-\d{4})?\s*)?(\d+\.\d+\.\d+)")
-HEIGHT_RE = re.compile(r"(?:建筑高度|高度)?(?:大于|超过)?\s*(\d+(?:\.\d+)?)\s*(?:m|米)", re.IGNORECASE)
+__all__ = [
+    "BUILDING_CATEGORIES",
+    "FIRE_RESISTANCE_PATTERNS",
+    "FACILITY_TERMS",
+    "ANAPHORA_MARKERS",
+    "CLAUSE_CODE_RE",
+    "HEIGHT_RE",
+    "TurnAnalysis",
+    "normalize_with_offsets",
+    "extract_turn_context",
+    "extract_entity_spans",
+    "analyze_utterance",
+    "rewrite_with_coreference",
+    "build_point_query",
+]
 
 
 def normalize_with_offsets(raw_text: str) -> NormalizedOffsetMap:
@@ -101,12 +84,13 @@ def normalize_with_offsets(raw_text: str) -> NormalizedOffsetMap:
 
 
 def extract_turn_context(history_turns: tuple[str, ...]) -> DialogTurnContext:
-    """Accumulate nearest valid building category, fire grade, height, and facility across history."""
+    """Accumulate nearest valid building category, fire grade, height, part location, and facility."""
     building_category = ""
     fire_grade = ""
     height_m: float | None = None
     has_sprinkler: bool | None = None
     facility_focus = ""
+    part_location = ""
     clause_codes: list[str] = []
 
     for turn in history_turns:
@@ -122,6 +106,9 @@ def extract_turn_context(history_turns: tuple[str, ...]) -> DialogTurnContext:
         h_match = HEIGHT_RE.search(norm)
         if h_match:
             height_m = float(h_match.group(1))
+        location = extract_part_location(norm)
+        if location:
+            part_location = location
         if "自动喷水" in norm or "自动灭火" in norm:
             has_sprinkler = True
         elif "未设自喷" in norm or "无自动灭火" in norm:
@@ -142,6 +129,7 @@ def extract_turn_context(history_turns: tuple[str, ...]) -> DialogTurnContext:
         has_sprinkler=has_sprinkler,
         facility_focus=facility_focus,
         referenced_clause_codes=tuple(clause_codes),
+        part_location=part_location,
     )
 
 
@@ -198,40 +186,102 @@ def extract_entity_spans(offset_map: NormalizedOffsetMap, context: DialogTurnCon
     return tuple(spans)
 
 
+@dataclass(frozen=True)
+class TurnAnalysis:
+    """Full rewrite analysis: offsets, cumulative/effective context, points, and final query."""
+
+    offset_map: NormalizedOffsetMap
+    merged_context: DialogTurnContext
+    effective_context: DialogTurnContext
+    boundary: ContextBoundary
+    spans: tuple[EntitySpan, ...]
+    resolved_text: str
+    rewritten_query: str
+    coreference_applied: bool
+    question_points: tuple[QuestionPoint, ...]
+
+
+def _build_effective_context(
+    utterance: str,
+    prior_ctx: DialogTurnContext,
+    boundary: ContextBoundary,
+) -> DialogTurnContext:
+    """Boundary-scoped context: current-turn facts win; dropped old slots stay empty."""
+    if not boundary.switched:
+        return prior_ctx
+
+    current_ctx = extract_turn_context((utterance,))
+    dropped = set(boundary.dropped_slots)
+    return DialogTurnContext(
+        building_category="" if "building_category" in dropped else (
+            current_ctx.building_category or boundary.new_category
+        ),
+        fire_resistance_grade="" if "fire_resistance_grade" in dropped else current_ctx.fire_resistance_grade,
+        building_height_m=None if "building_height_m" in dropped else current_ctx.building_height_m,
+        has_sprinkler=None if "has_sprinkler" in dropped else current_ctx.has_sprinkler,
+        facility_focus=current_ctx.facility_focus or prior_ctx.facility_focus,
+        referenced_clause_codes=current_ctx.referenced_clause_codes,
+        part_location="" if "part_location" in dropped else (
+            current_ctx.part_location or boundary.new_part_location
+        ),
+    )
+
+
+def analyze_utterance(utterance: str, history_turns: tuple[str, ...]) -> TurnAnalysis:
+    """Normalize, resolve coreference, detect part-switch boundary, and decompose question points."""
+    offset_map = normalize_with_offsets(utterance)
+    norm = offset_map.normalized_text
+    prior_ctx = extract_turn_context(history_turns)
+    merged_ctx = extract_turn_context(history_turns + (utterance,))
+
+    boundary = resolve_context_boundary(norm, prior_ctx)
+    effective_ctx = _build_effective_context(utterance, prior_ctx, boundary)
+
+    # Entity/anaphora resolution uses the boundary-effective context so that a
+    # switched follow-up does not resolve "该车库" against the old high-rise.
+    spans = extract_entity_spans(offset_map, effective_ctx)
+
+    resolved = norm
+    coref_applied = False
+    for span in spans:
+        if span.entity_type == "ANAPHORA" and span.resolved_to:
+            resolved = resolved.replace(span.normalized_value, span.resolved_to)
+            coref_applied = True
+
+    prefix_parts = context_prefix_parts(effective_ctx, resolved)
+    if prefix_parts:
+        coref_applied = True
+    rewritten_query = f"[{' '.join(prefix_parts)}] {resolved}" if prefix_parts else resolved
+
+    question_points = decompose_question_points(resolved)
+    return TurnAnalysis(
+        offset_map=offset_map,
+        merged_context=merged_ctx,
+        effective_context=effective_ctx,
+        boundary=boundary,
+        spans=spans,
+        resolved_text=resolved,
+        rewritten_query=rewritten_query,
+        coreference_applied=coref_applied,
+        question_points=question_points,
+    )
+
+
 def rewrite_with_coreference(
     utterance: str,
     history_turns: tuple[str, ...],
 ) -> tuple[NormalizedOffsetMap, DialogTurnContext, tuple[EntitySpan, ...], str, bool]:
     """Normalize text, resolve multi-turn coreferences, and synthesize standalone retrieval query."""
-    offset_map = normalize_with_offsets(utterance)
-    prior_ctx = extract_turn_context(history_turns)
-    merged_ctx = extract_turn_context(history_turns + (utterance,))
-    spans = extract_entity_spans(offset_map, prior_ctx)
+    analysis = analyze_utterance(utterance, history_turns)
+    return (
+        analysis.offset_map,
+        analysis.merged_context,
+        analysis.spans,
+        analysis.rewritten_query,
+        analysis.coreference_applied,
+    )
 
-    rewritten = offset_map.normalized_text
-    coref_applied = False
 
-    # Replace anaphoric tokens with resolved domain entities
-    for span in spans:
-        if span.entity_type == "ANAPHORA" and span.resolved_to:
-            rewritten = rewritten.replace(span.normalized_value, span.resolved_to)
-            coref_applied = True
-
-    prefix_parts: list[str] = []
-    if prior_ctx.building_category and prior_ctx.building_category not in rewritten:
-        prefix_parts.append(prior_ctx.building_category)
-        coref_applied = True
-    if prior_ctx.fire_resistance_grade and prior_ctx.fire_resistance_grade not in rewritten:
-        prefix_parts.append(f"{prior_ctx.fire_resistance_grade}耐火等级")
-        coref_applied = True
-    if prior_ctx.building_height_m is not None and f"{int(prior_ctx.building_height_m)}" not in rewritten:
-        prefix_parts.append(f"建筑高度{prior_ctx.building_height_m:g}m")
-        coref_applied = True
-    if prior_ctx.has_sprinkler is True and "自动" not in rewritten:
-        prefix_parts.append("设置自动喷水灭火系统")
-        coref_applied = True
-
-    if prefix_parts:
-        rewritten = f"[{' '.join(prefix_parts)}] {rewritten}"
-
-    return offset_map, merged_ctx, spans, rewritten, coref_applied
+def build_point_query(context: DialogTurnContext, point: QuestionPoint) -> str:
+    """Build the per-point retrieval query with boundary-resolved context prefix."""
+    return build_standalone_point_query(context, point.text)

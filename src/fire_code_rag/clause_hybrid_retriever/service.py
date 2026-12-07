@@ -8,12 +8,15 @@ from .clause_scorer import (
     compute_ece,
     compute_normalized_free_energy,
     evaluate_retrieval_metrics,
+    merge_coverage_candidates,
     score_authorized_clauses,
     stable_logsumexp,
     stable_softmax,
 )
 from .contracts import (
     CalibrationReport,
+    CompositePointResult,
+    CompositeRetrievalResult,
     RetrievalEvalMetrics,
     RetrievalRequest,
     RetrievalResult,
@@ -87,6 +90,86 @@ class ClauseHybridRetrieverService:
             max_confidence=max_conf,
             empty_set_count=0,
             candidates=top_candidates,
+        )
+
+    def retrieve_composite(
+        self,
+        point_queries: tuple[tuple[str, str], ...] | list[tuple[str, str]],
+        authorized_active_clauses: tuple[dict[str, Any], ...],
+        config_hash: str = "",
+        composite_query: str = "",
+        top_k: int = 4,
+        temperature: float = 1.35,
+        ood_energy_threshold: float = 0.45,
+        ood_min_alignment: float = 0.40,
+    ) -> CompositeRetrievalResult:
+        """Fan out one retrieval per decomposed question point and merge with coverage guarantees.
+
+        Each point is scored independently against the same ACL-pruned active
+        corpus, so a secondary question point is never lost to global ranking
+        distortion. The merged candidate list reserves every point leader.
+        """
+        if not point_queries:
+            raise ValueError("point_queries must contain at least one question point")
+
+        point_results: list[CompositePointResult] = []
+        bundles: list[tuple[str, tuple[RetrievalCandidate, ...]]] = []
+        for point_index, (point_id, point_query) in enumerate(point_queries, start=1):
+            request = RetrievalRequest(
+                rewritten_query=point_query,
+                authorized_active_clauses=authorized_active_clauses,
+                config_hash=config_hash,
+                top_k=top_k,
+                temperature=temperature,
+                ood_energy_threshold=ood_energy_threshold,
+                ood_min_alignment=ood_min_alignment,
+            )
+            result = self.retrieve(request)
+            point_results.append(
+                CompositePointResult(
+                    point_id=point_id,
+                    point_index=point_index,
+                    query=point_query,
+                    result=result,
+                )
+            )
+            bundles.append((point_id, result.candidates))
+
+        merged = merge_coverage_candidates(
+            bundles,
+            global_top_k=max(top_k * 2, len(point_queries) * 2, 6),
+        )
+        covered_ids = tuple(
+            point.point_id
+            for point in point_results
+            if not point.result.ood_rejected
+            and point.result.empty_set_count == 0
+            and point.result.candidates
+        )
+        all_ood = all(point.result.ood_rejected for point in point_results)
+        all_empty = all(point.result.empty_set_count > 0 for point in point_results)
+        if all_ood:
+            status_code = REASON_OOD_REJECTED
+            ood_rejected = True
+            empty_set_count = 0
+        elif all_empty:
+            status_code = REASON_EMPTY_CORPUS
+            ood_rejected = False
+            empty_set_count = sum(point.result.empty_set_count for point in point_results)
+        else:
+            status_code = REASON_OK
+            ood_rejected = False
+            empty_set_count = sum(point.result.empty_set_count for point in point_results)
+
+        return CompositeRetrievalResult(
+            query=composite_query or point_results[0].query,
+            config_hash=config_hash,
+            points=tuple(point_results),
+            candidates=merged,
+            status_code=status_code,
+            ood_rejected=ood_rejected,
+            empty_set_count=empty_set_count,
+            coverage_point_ids=covered_ids,
         )
 
     def softmax(self, logits: list[float], temperature: float = 1.0) -> list[float]:

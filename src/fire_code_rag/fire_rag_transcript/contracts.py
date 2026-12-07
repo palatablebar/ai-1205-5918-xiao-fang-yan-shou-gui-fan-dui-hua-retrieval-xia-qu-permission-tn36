@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..citation_grounding_check.contracts import GroundingAuditResult
@@ -25,6 +25,8 @@ class TranscriptAssembleRequest:
     revision_result: RevisionFilterResult
     retrieval_result: RetrievalResult
     grounding_result: GroundingAuditResult
+    # Optional per-question-point checklist (composite inquiry coverage ledger).
+    checklist: dict[str, Any] | None = None
 
     def validate(self) -> None:
         if not self.transcript_id.strip():
@@ -55,6 +57,7 @@ class TranscriptRecord:
     grounded_pass: bool
     verification_memo: tuple[str, ...]
     payload: dict[str, Any]
+    checklist: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +78,7 @@ class TranscriptRecord:
             "ood_rejected": self.ood_rejected,
             "grounded_pass": self.grounded_pass,
             "verification_memo": list(self.verification_memo),
+            "checklist": self.checklist,
             "payload": self.payload,
         }
 

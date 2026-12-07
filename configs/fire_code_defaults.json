@@ -9,6 +9,7 @@
     "bm25_b": 0.72,
     "dense_dim": 32,
     "top_k": 5,
+    "composite_point_top_k": 4,
     "calibration_temperature": 1.35,
     "ood_energy_threshold": 0.45,
     "ood_min_alignment": 0.40

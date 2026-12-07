@@ -41,3 +41,11 @@
 | `REVISION_INTERVAL_OVERLAP` | 409 | 同条款号版本存在生效区间 `[eff_from, eff_to)` 重叠 |
 | `GROUNDING_REVOKED_CLAUSE_CITED` | 200 | 核查单引用了已废止或已替代条文 |
 | `GROUNDING_SPAN_MISMATCH` | 200 | 核查单引文片段或字节偏移与原文不一致 |
+
+## 5. 复合问询核查单契约（双问点覆盖与分号例外保全）
+
+1. **问点分解**：改写阶段在 NFKC 归一化文本上分解 `QuestionPoint`。强连接词 `以及/并且/而且/同时/另外/还有` 必拆；弱连接词 `和/与/及/、` 仅当两侧命中互不相交的具体主题轴（`AREA_LIMIT/ELEVATOR/ELEVATOR_LOAD/EXIT_DISTANCE/GARAGE/FACTORY/...`）时拆分，故 `一、二级耐火等级` 这类等级枚举不会被切碎；条件/限定短句合并回相邻问点；含 `加倍/增加N倍` 的问句保持单问点以保全条件链。
+2. **上下文边界**：当前轮相对累计上下文出现建筑部位族切换（如 `一类高层公共建筑/地上` → `地下车库/地下`）或 `地上↔地下` 轴翻转时，`ContextBoundary.switched=true`，边界有效上下文 `effective_context` 丢弃未在新轮重述的 `building_height_m`、`fire_resistance_grade`、`has_sprinkler`、`building_category`；每问点召回查询只使用边界有效上下文，累计 `context` 仅作审计保留。
+3. **覆盖优先排序**：`ClauseHybridRetrieverService.retrieve_composite` 对每个问点以同一 ACL/生效集合独立检索 `top_k`；`merge_coverage_candidates` 先按问点顺序保留各问点 Top1（覆盖通道路由），再按 `(raw_logit, calibrated_prob)` 填充去重，保证次要问点不因全局排序失真出局。
+4. **分号段与取舍**：`segment_clause_text` 以 `。`/`；` 切分并保留分隔符，每段携带 `[char_start,char_end)` 与 `[byte_start,byte_end)`。每问点在其召回首位（首个过相关性阈值）候选条款内选取直接作答的最小段作为 `PRIMARY`；信号命中自喷/加倍时显式补选分号后例外/加倍段（`SEMICOLON_EXCEPTION`）；`DOUBLING` 意图由 `build_doubling_condition_span` 向左合并相邻的耐火等级/基数限定段，形成一条连续、字节对齐的条件保全引文（须同时包含加倍条件与 `一、二级` 耐火等级限定）。
+5. **核查单结构与核验**：响应 `payload.checklist`（及顶层 `checklist`）含 `points[].status ∈ {COVERED, NO_EVIDENCE, OOD_REJECTED, EMPTY_CORPUS}`、`clause_ids`、`retrieved_clause_ids`、`citation_sentence_indexes` 与 `coverage_complete`；`payload.grounding.memo_sentences` 每条带 `question_point_id/quote_role/segment_indexes` 与真实 span。所有引文必须通过既有 `audit_memo_sentences` 的字符切片与 UTF-8 字节切片双路精确比对，`grounded_pass=true` 且 `revoked_citation_count=0`。

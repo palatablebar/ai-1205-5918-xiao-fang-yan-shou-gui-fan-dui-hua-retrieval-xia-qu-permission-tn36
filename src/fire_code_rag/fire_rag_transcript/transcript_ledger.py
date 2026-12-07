@@ -71,6 +71,7 @@ def assemble_transcript_record(request: TranscriptAssembleRequest) -> Transcript
         "revision_chain": request.revision_result.to_dict(),
         "retrieval": request.retrieval_result.to_dict(),
         "grounding": request.grounding_result.to_dict(),
+        "checklist": request.checklist or {},
         "verification_memo": memo_lines,
     }
 
@@ -93,6 +94,7 @@ def assemble_transcript_record(request: TranscriptAssembleRequest) -> Transcript
         grounded_pass=request.grounding_result.grounded_pass,
         verification_memo=tuple(memo_lines),
         payload=payload,
+        checklist=request.checklist or {},
     )
 
 

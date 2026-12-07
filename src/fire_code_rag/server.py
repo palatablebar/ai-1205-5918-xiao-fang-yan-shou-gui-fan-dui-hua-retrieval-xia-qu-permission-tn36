@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .citation_grounding_check import CitationGroundingCheckService
-from .clause_hybrid_retriever import ClauseHybridRetrieverService, RetrievalRequest
+from .citation_grounding_check import CitationGroundingCheckService, ChecklistPointInput
+from .clause_hybrid_retriever import ClauseHybridRetrieverService, RetrievalRequest, RetrievalResult
 from .code_revision_chain import CodeRevisionChainService, RevisionFilterRequest
 from .core import FireRagError, FireWalStore, utc_now_iso
 from .district_acl_pruner import AclPruneRequest, DistrictAclPrunerService, InspectorPrincipal
@@ -22,7 +22,13 @@ from .fire_corpus_version_db import (
     RevokeClauseRequest,
     RollbackVersionRequest,
 )
-from .fire_dialog_rewriter import DialogRewriteRequest, FireDialogRewriterService
+from .fire_dialog_rewriter import (
+    DialogRewriteRequest,
+    FireDialogRewriterService,
+    QuestionPoint,
+    build_standalone_point_query,
+    context_prefix_parts,
+)
 from .fire_rag_transcript import FireRagTranscriptService, TranscriptAssembleRequest
 
 
@@ -109,24 +115,105 @@ class FireRagRouter:
         )
 
         ret_cfg = self.defaults.get("retrieval", {})
-        retrieval_res = self.retriever.retrieve(
-            RetrievalRequest(
-                rewritten_query=rewrite_res.rewritten_query,
-                authorized_active_clauses=rev_res.active_clauses,
-                config_hash=active_hash,
-                top_k=int(payload.get("top_k") or ret_cfg.get("top_k", 5)),
-                temperature=float(ret_cfg.get("calibration_temperature", 1.35)),
-                ood_energy_threshold=float(ret_cfg.get("ood_energy_threshold", 0.45)),
-                ood_min_alignment=float(ret_cfg.get("ood_min_alignment", 0.40)),
-            )
+        point_top_k = int(
+            payload.get("top_k")
+            or ret_cfg.get("composite_point_top_k")
+            or ret_cfg.get("top_k", 5)
         )
+        temperature = float(ret_cfg.get("calibration_temperature", 1.35))
+        ood_energy_threshold = float(ret_cfg.get("ood_energy_threshold", 0.45))
+        ood_min_alignment = float(ret_cfg.get("ood_min_alignment", 0.40))
 
         all_clauses = tuple(self.store.load_all_clauses())
-        grounding_res = self.grounding.synthesize_and_verify(
-            retrieval_result=retrieval_res,
-            active_clauses=rev_res.active_clauses,
-            all_clauses=all_clauses,
+
+        # Composite inquiry handling: decompose into question points and run
+        # one boundary-resolved recall fan-out per point so both question points
+        # are covered regardless of global ranking distortion.
+        question_points = tuple(rewrite_res.question_points)
+        if not question_points:
+            question_points = (
+                QuestionPoint(
+                    point_id="Q1",
+                    point_index=1,
+                    text=rewrite_res.normalized_utterance or utterance,
+                ),
+            )
+        effective_context = rewrite_res.effective_context or rewrite_res.context
+
+        point_queries: list[tuple[str, str]] = []
+        point_context_terms: dict[str, tuple[str, ...]] = {}
+        for point in question_points:
+            context_terms = tuple(context_prefix_parts(effective_context, point.text))
+            point_context_terms[point.point_id] = context_terms
+            point_queries.append(
+                (point.point_id, build_standalone_point_query(effective_context, point.text))
+            )
+
+        composite_res = self.retriever.retrieve_composite(
+            point_queries=tuple(point_queries),
+            authorized_active_clauses=rev_res.active_clauses,
+            config_hash=active_hash,
+            composite_query=rewrite_res.rewritten_query,
+            top_k=point_top_k,
+            temperature=temperature,
+            ood_energy_threshold=ood_energy_threshold,
+            ood_min_alignment=ood_min_alignment,
         )
+        point_results_by_id = {item.point_id: item.result for item in composite_res.points}
+
+        # Merged coverage-preserving RetrievalResult consumed by the transcript
+        # ledger and the legacy abstain/empty grounding path.
+        retrieval_res = RetrievalResult(
+            query=rewrite_res.rewritten_query,
+            config_hash=active_hash,
+            status_code=composite_res.status_code,
+            ood_rejected=composite_res.ood_rejected,
+            free_energy=max(
+                (item.result.free_energy for item in composite_res.points), default=0.0
+            ),
+            max_alignment=max(
+                (item.result.max_alignment for item in composite_res.points), default=0.0
+            ),
+            max_confidence=(
+                composite_res.candidates[0].calibrated_prob if composite_res.candidates else 0.0
+            ),
+            empty_set_count=composite_res.empty_set_count,
+            candidates=composite_res.candidates,
+        )
+
+        checklist_payload: dict[str, Any] = {}
+        if (
+            retrieval_res.ood_rejected
+            or retrieval_res.empty_set_count > 0
+            or not retrieval_res.candidates
+        ):
+            grounding_res = self.grounding.synthesize_and_verify(
+                retrieval_result=retrieval_res,
+                active_clauses=rev_res.active_clauses,
+                all_clauses=all_clauses,
+            )
+        else:
+            point_inputs = tuple(
+                ChecklistPointInput(
+                    point_id=point.point_id,
+                    point_index=point.point_index,
+                    question_text=point.text,
+                    intent_tags=point.intent_tags,
+                    retrieval_result=point_results_by_id[point.point_id],
+                    context_terms=point_context_terms.get(point.point_id, ()),
+                )
+                for point in question_points
+            )
+            synthesis = self.grounding.synthesize_checklist(
+                point_inputs=point_inputs,
+                active_clauses=rev_res.active_clauses,
+                all_clauses=all_clauses,
+            )
+            grounding_res = synthesis.audit
+            checklist_payload = synthesis.checklist.to_dict()
+            # Preserve the per-point recall/ranking evidence in the audit ledger
+            # so coverage of both question points is independently inspectable.
+            checklist_payload["composite_retrieval"] = composite_res.to_dict()
 
         transcript_id = str(payload.get("transcript_id") or f"tr-{uuid.uuid4().hex[:12]}")
         record = self.transcripts.record_transcript(
@@ -140,6 +227,7 @@ class FireRagRouter:
                 revision_result=rev_res,
                 retrieval_result=retrieval_res,
                 grounding_result=grounding_res,
+                checklist=checklist_payload,
             ),
             export_path=export_path,
         )

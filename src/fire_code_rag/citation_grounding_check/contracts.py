@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..clause_hybrid_retriever.contracts import RetrievalResult
+
 
 @dataclass(frozen=True)
 class MemoSentence:
@@ -18,6 +20,11 @@ class MemoSentence:
     span_char_end: int
     span_byte_start: int
     span_byte_end: int
+    # Composite-checklist linkage (defaults keep the legacy flat memo contract).
+    question_point_id: str = ""
+    question_point_index: int = 0
+    quote_role: str = "PRIMARY"
+    segment_indexes: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,6 +36,84 @@ class MemoSentence:
             "span_char_end": self.span_char_end,
             "span_byte_start": self.span_byte_start,
             "span_byte_end": self.span_byte_end,
+            "question_point_id": self.question_point_id,
+            "question_point_index": self.question_point_index,
+            "quote_role": self.quote_role,
+            "segment_indexes": list(self.segment_indexes),
+        }
+
+
+@dataclass(frozen=True)
+class ChecklistPointInput:
+    """One decomposed question point together with its independent retrieval result."""
+
+    point_id: str
+    point_index: int
+    question_text: str
+    intent_tags: tuple[str, ...]
+    retrieval_result: RetrievalResult
+    context_terms: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ChecklistPoint:
+    """Coverage verdict and citations for one question point on the checklist."""
+
+    point_id: str
+    point_index: int
+    question_text: str
+    intent_tags: tuple[str, ...]
+    status: str  # COVERED / NO_EVIDENCE / OOD_REJECTED / EMPTY_CORPUS
+    clause_ids: tuple[str, ...]
+    retrieved_clause_ids: tuple[str, ...]
+    citation_sentence_indexes: tuple[int, ...]
+    coverage_score: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "point_id": self.point_id,
+            "point_index": self.point_index,
+            "question_text": self.question_text,
+            "intent_tags": list(self.intent_tags),
+            "status": self.status,
+            "clause_ids": list(self.clause_ids),
+            "retrieved_clause_ids": list(self.retrieved_clause_ids),
+            "citation_sentence_indexes": list(self.citation_sentence_indexes),
+            "coverage_score": round(self.coverage_score, 6),
+        }
+
+
+@dataclass(frozen=True)
+class QuestionChecklist:
+    """The per-question-point verification checklist with globally numbered quotes."""
+
+    points: tuple[ChecklistPoint, ...]
+    memo_sentences: tuple[MemoSentence, ...]
+    coverage_complete: bool
+    covered_point_count: int
+    total_point_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "coverage_complete": self.coverage_complete,
+            "covered_point_count": self.covered_point_count,
+            "total_point_count": self.total_point_count,
+            "points": [point.to_dict() for point in self.points],
+            "memo_sentences": [sent.to_dict() for sent in self.memo_sentences],
+        }
+
+
+@dataclass(frozen=True)
+class ChecklistSynthesis:
+    """Checklist plan plus the independent byte-span audit verdict for every quote."""
+
+    checklist: QuestionChecklist
+    audit: GroundingAuditResult
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checklist": self.checklist.to_dict(),
+            "audit": self.audit.to_dict(),
         }
 
 

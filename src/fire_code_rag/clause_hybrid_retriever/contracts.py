@@ -88,6 +88,55 @@ class RetrievalResult:
 
 
 @dataclass(frozen=True)
+class CompositePointResult:
+    """Per-question-point retrieval result inside a composite inquiry fan-out."""
+
+    point_id: str
+    point_index: int
+    query: str
+    result: RetrievalResult
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "point_id": self.point_id,
+            "point_index": self.point_index,
+            "query": self.query,
+            "result": self.result.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class CompositeRetrievalResult:
+    """Coverage-preserving composite retrieval: per-point hits plus merged ranking.
+
+    The merged ``candidates`` list guarantees every decomposed question point's
+    top candidate is retained before global score fill, so a high-scoring first
+    question cannot push a secondary question point out of the checklist.
+    """
+
+    query: str
+    config_hash: str
+    points: tuple[CompositePointResult, ...]
+    candidates: tuple[RetrievalCandidate, ...]
+    status_code: str = "OK"
+    ood_rejected: bool = False
+    empty_set_count: int = 0
+    coverage_point_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query": self.query,
+            "config_hash": self.config_hash,
+            "status_code": self.status_code,
+            "ood_rejected": self.ood_rejected,
+            "empty_set_count": self.empty_set_count,
+            "coverage_point_ids": list(self.coverage_point_ids),
+            "points": [point.to_dict() for point in self.points],
+            "candidates": [c.to_dict() for c in self.candidates],
+        }
+
+
+@dataclass(frozen=True)
 class CalibrationReport:
     """Comparison of uncalibrated vs temperature-scaled Expected Calibration Error (ECE)."""
 

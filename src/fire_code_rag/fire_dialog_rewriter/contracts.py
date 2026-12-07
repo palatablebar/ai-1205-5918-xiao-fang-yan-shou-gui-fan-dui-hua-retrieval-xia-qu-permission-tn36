@@ -16,6 +16,8 @@ class DialogTurnContext:
     has_sprinkler: bool | None = None
     facility_focus: str = ""
     referenced_clause_codes: tuple[str, ...] = ()
+    # Part-location axis of the latest context-bearing turn: "地上" / "地下" / "".
+    part_location: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -25,6 +27,57 @@ class DialogTurnContext:
             "has_sprinkler": self.has_sprinkler,
             "facility_focus": self.facility_focus,
             "referenced_clause_codes": list(self.referenced_clause_codes),
+            "part_location": self.part_location,
+        }
+
+
+@dataclass(frozen=True)
+class QuestionPoint:
+    """A single question point decomposed from a composite inspector utterance."""
+
+    point_id: str
+    point_index: int
+    text: str
+    intent_tags: tuple[str, ...] = ()
+    topic_axes: tuple[str, ...] = ()
+    connectors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "point_id": self.point_id,
+            "point_index": self.point_index,
+            "text": self.text,
+            "intent_tags": list(self.intent_tags),
+            "topic_axes": list(self.topic_axes),
+            "connectors": list(self.connectors),
+        }
+
+
+@dataclass(frozen=True)
+class ContextBoundary:
+    """Boundary verdict for a follow-up turn that switches building part/context."""
+
+    switched: bool
+    boundary_type: str = "NONE"  # "BUILDING_PART" or "NONE"
+    reason_code: str = "CONTEXT_CONTINUED"
+    inherited_category: str = ""
+    new_category: str = ""
+    inherited_part_location: str = ""
+    new_part_location: str = ""
+    dropped_slots: tuple[str, ...] = ()
+    signals: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "switched": self.switched,
+            "boundary_type": self.boundary_type,
+            "reason_code": self.reason_code,
+            "inherited_category": self.inherited_category,
+            "new_category": self.new_category,
+            "inherited_part_location": self.inherited_part_location,
+            "new_part_location": self.new_part_location,
+            "dropped_slots": list(self.dropped_slots),
+            "signals": list(self.signals),
         }
 
 
@@ -107,6 +160,10 @@ class DialogRewriteResult:
     entity_spans: tuple[EntitySpan, ...] = field(default_factory=tuple)
     coreference_applied: bool = False
     reason_code: str = "OK"
+    # Composite-question decomposition and part-switch boundary (new in checklist pipeline).
+    question_points: tuple[QuestionPoint, ...] = field(default_factory=tuple)
+    context_boundary: ContextBoundary | None = None
+    effective_context: DialogTurnContext | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,4 +175,7 @@ class DialogRewriteResult:
             "entity_spans": [span.to_dict() for span in self.entity_spans],
             "coreference_applied": self.coreference_applied,
             "reason_code": self.reason_code,
+            "question_points": [point.to_dict() for point in self.question_points],
+            "context_boundary": self.context_boundary.to_dict() if self.context_boundary else None,
+            "effective_context": self.effective_context.to_dict() if self.effective_context else None,
         }

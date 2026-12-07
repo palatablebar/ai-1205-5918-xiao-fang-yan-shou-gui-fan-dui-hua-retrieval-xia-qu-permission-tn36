@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..clause_hybrid_retriever.contracts import RetrievalCandidate, RetrievalResult
-from .contracts import GroundingAuditRequest, GroundingAuditResult
+from ..clause_hybrid_retriever.contracts import RetrievalResult
+from .checklist_builder import plan_checklist
+from .contracts import (
+    ChecklistPointInput,
+    ChecklistSynthesis,
+    GroundingAuditRequest,
+    GroundingAuditResult,
+)
 from .grounding_auditor import audit_memo_sentences, build_memo_from_candidates
 
 
@@ -29,7 +35,7 @@ class CitationGroundingCheckService:
                 abstain_reason=retrieval_result.status_code,
             )
 
-        candidates: tuple[RetrievalCandidate, ...] = retrieval_result.candidates
+        candidates: tuple[Any, ...] = retrieval_result.candidates
         memo = build_memo_from_candidates(candidates, max_sentences=max_sentences)
         return audit_memo_sentences(
             memo_sentences=memo,
@@ -37,6 +43,28 @@ class CitationGroundingCheckService:
             all_clauses=all_clauses,
             abstained=False,
         )
+
+    def synthesize_checklist(
+        self,
+        point_inputs: tuple[ChecklistPointInput, ...] | list[ChecklistPointInput],
+        active_clauses: tuple[dict[str, Any], ...],
+        all_clauses: tuple[dict[str, Any], ...] = (),
+    ) -> ChecklistSynthesis:
+        """Build a per-question-point checklist and audit every exact byte-aligned quote.
+
+        Unlike :meth:`synthesize_and_verify` (legacy top-candidate memo), this
+        path consumes one independent retrieval result per decomposed question
+        point, keeps semicolon exceptions, and allocates compact segment spans
+        to each point without crowding the other point's evidence.
+        """
+        checklist = plan_checklist(point_inputs, active_clauses, all_clauses)
+        audit = audit_memo_sentences(
+            memo_sentences=checklist.memo_sentences,
+            active_clauses=active_clauses,
+            all_clauses=all_clauses,
+            abstained=False,
+        )
+        return ChecklistSynthesis(checklist=checklist, audit=audit)
 
     def audit_memo(self, request: GroundingAuditRequest) -> GroundingAuditResult:
         """Audit an externally supplied memo against active and historical clause tables."""

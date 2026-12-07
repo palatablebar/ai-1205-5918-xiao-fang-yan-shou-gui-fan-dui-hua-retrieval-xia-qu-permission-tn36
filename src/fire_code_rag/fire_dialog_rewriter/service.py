@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .contracts import DialogRewriteRequest, DialogRewriteResult, NormalizedOffsetMap
-from .dialog_rewriter import normalize_with_offsets, rewrite_with_coreference
+from .dialog_rewriter import analyze_utterance, normalize_with_offsets, rewrite_with_coreference
 
 
 class FireDialogRewriterService:
@@ -12,20 +12,31 @@ class FireDialogRewriterService:
     def rewrite(self, request: DialogRewriteRequest) -> DialogRewriteResult:
         """Validate request, resolve multi-turn anaphora, and emit exact entity spans."""
         request.validate()
-        offset_map, ctx, spans, rewritten, coref_applied = rewrite_with_coreference(
+        analysis = analyze_utterance(
             utterance=request.utterance,
             history_turns=request.history_turns,
         )
         return DialogRewriteResult(
             session_id=request.session_id,
             raw_utterance=request.utterance,
-            normalized_utterance=offset_map.normalized_text,
-            rewritten_query=rewritten,
-            context=ctx,
-            entity_spans=spans,
-            coreference_applied=coref_applied,
+            normalized_utterance=analysis.offset_map.normalized_text,
+            rewritten_query=analysis.rewritten_query,
+            context=analysis.merged_context,
+            entity_spans=analysis.spans,
+            coreference_applied=analysis.coreference_applied,
             reason_code="OK",
+            question_points=analysis.question_points,
+            context_boundary=analysis.boundary,
+            effective_context=analysis.effective_context,
         )
+
+    def rewrite_with_legacy_coreference(
+        self,
+        utterance: str,
+        history_turns: tuple[str, ...],
+    ):
+        """Expose the legacy 5-tuple coreference helper for backward-compatible callers."""
+        return rewrite_with_coreference(utterance, history_turns)
 
     def rewrite_session_turns(self, session_id: str, turns: list[str]) -> list[DialogRewriteResult]:
         """Rewrite a sequence of turns incrementally, accumulating architectural context."""

@@ -6,7 +6,7 @@ import hashlib
 import math
 import re
 from collections import Counter
-from typing import Any
+from typing import Any, Sequence
 
 from .contracts import CalibrationReport, RetrievalCandidate, RetrievalEvalMetrics
 
@@ -360,3 +360,40 @@ def evaluate_retrieval_metrics(
         empty_positive_queries=empty_pos,
         status_code="OK",
     )
+
+
+def merge_coverage_candidates(
+    point_candidates: Sequence[tuple[str, Sequence[RetrievalCandidate]]],
+    global_top_k: int = 8,
+) -> tuple[RetrievalCandidate, ...]:
+    """Merge per-question-point rankings while guaranteeing every point's leader survives.
+
+    Global single-query ranking can distort a composite inquiry: a strongly
+    scored first point may occupy every top slot and push the secondary point's
+    clause out of ``top_k``. This merge reserves each point's best candidate
+    first (coverage pass), then fills remaining slots by global score.
+    """
+    merged: list[RetrievalCandidate] = []
+    seen_clause_ids: set[str] = set()
+
+    # Coverage pass: one guaranteed leader per non-empty question point.
+    for _point_id, candidates in point_candidates:
+        if not candidates:
+            continue
+        leader = candidates[0]
+        if leader.clause_id not in seen_clause_ids:
+            seen_clause_ids.add(leader.clause_id)
+            merged.append(leader)
+
+    # Fill pass: remaining per-point candidates ordered by raw score.
+    extras: list[RetrievalCandidate] = []
+    for _point_id, candidates in point_candidates:
+        for candidate in candidates[1:]:
+            if candidate.clause_id not in seen_clause_ids:
+                seen_clause_ids.add(candidate.clause_id)
+                extras.append(candidate)
+    extras.sort(key=lambda item: (item.raw_logit, item.calibrated_prob), reverse=True)
+
+    remaining_slots = max(0, global_top_k - len(merged))
+    merged.extend(extras[:remaining_slots])
+    return tuple(merged)
